@@ -1,0 +1,119 @@
+# A tag `v*` publishes the libraries, signed, to https://maven.ankka.cloud and the image to GitHub Container
+# Registry. Only a tag publishes anything; the version is the tag's, through sbt-dynver, so the tree must be
+# clean (a dirty tree makes a snapshot of a release).
+#
+# Maven Central is a second destination, off until the repository variable PUBLISH_TO_CENTRAL is `true`; it
+# then takes the same files, with the portal's user token in SONATYPE_USERNAME and SONATYPE_PASSWORD.
+#
+# The secrets are the organisation's, given to this repository: PGP_SECRET and PGP_PASSPHRASE sign, and the
+# ankka-release GitHub App (RELEASE_APP_PRIVATE_KEY) pushes to ankka-cloud/maven (release-access.yml).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  access:
+    # Before anything is published: the secrets are set and the app may push where this release pushes.
+    uses: ./.github/workflows/release-access.yml
+    secrets: inherit
+
+  publish:
+    needs: access
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
+      - name: The version comes from a clean tree, or not at all
+        run: |
+          git update-index -q --refresh
+          git diff-index --quiet HEAD -- || { echo "::error::working tree is dirty"; git status --porcelain; exit 1; }
+      # A published version never changes, so a re-run of the tag asks first and builds nothing.
+      - name: Is this version already published?
+        id: published
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          url="https://maven.ankka.cloud/cloud/ankka/ankka-contrib-neo4j-graph-store_3/$version/ankka-contrib-neo4j-graph-store_3-$version.pom"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
+          echo "$url -> $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::$version is already on maven.ankka.cloud; not publishing it again"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      # ci-release imports the key and runs publishSigned, which `contrib.release.local` points at a
+      # directory (build.sbt), and then the command named here, whose default would upload to Central.
+      - name: Build and sign the release
+        if: steps.published.outputs.published != 'true'
+        env:
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          CI_SONATYPE_RELEASE: version
+        run: sbt "-Dcontrib.release.local=$RUNNER_TEMP/release" ci-release
+      - name: A token for ankka-cloud/maven
+        id: token
+        if: steps.published.outputs.published != 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: maven
+          permission-contents: write
+      - name: Publish to maven.ankka.cloud
+        if: steps.published.outputs.published != 'true'
+        env:
+          MAVEN_REPO_TOKEN: ${{ steps.token.outputs.token }}
+        run: .github/maven-publish.sh "$RUNNER_TEMP/release" "ankka-contrib ${GITHUB_REF_NAME#v}"
+      - name: Upload the same files to Maven Central
+        if: steps.published.outputs.published != 'true' && vars.PUBLISH_TO_CENTRAL == 'true'
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: .github/central-upload.sh "$RUNNER_TEMP/release" ankka-contrib ankka-contrib-neo4j-graph-store_3 "${GITHUB_REF_NAME#v}"
+
+  images:
+    needs: access
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DOCKER_REPOSITORY: ghcr.io/ankka-cloud
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: sbt graphSinkNeo4j/Docker/publish
+      - name: The image is public
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          docker logout ghcr.io
+          docker pull "ghcr.io/ankka-cloud/ankka-graph-sink-neo4j:$version" \
+            || { echo "::error::make the package public once, at https://github.com/orgs/ankka-cloud/packages/container/ankka-graph-sink-neo4j/settings, then re-run this job"; exit 1; }
